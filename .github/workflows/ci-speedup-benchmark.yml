@@ -1,0 +1,106 @@
+name: CI speedup benchmark
+
+on:
+  push:
+    branches: [ci/speedup-benchmark]
+
+permissions:
+  contents: read
+
+jobs:
+  browser:
+    if: github.repository == 'EfeDurmaz16/atlas-ci-bench'
+    name: Browser / ${{ matrix.variant.name }} / sample ${{ matrix.sample }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2]
+        variant:
+          - { name: workers-3, workers: 3, shard: 1/1 }
+          - { name: workers-4, workers: 4, shard: 1/1 }
+          - { name: shard-1, workers: 3, shard: 1/2 }
+          - { name: shard-2, workers: 3, shard: 2/2 }
+    env:
+      PLAYWRIGHT_CHANNEL: chrome
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - name: Run browser regression
+        env:
+          WORKERS: ${{ matrix.variant.workers }}
+          SHARD: ${{ matrix.variant.shard }}
+        run: vp exec playwright test --workers="$WORKERS" --shard="$SHARD"
+      - name: Upload browser evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: browser-${{ matrix.variant.name }}-${{ matrix.sample }}
+          path: test-results/
+          retention-days: 7
+
+  database:
+    if: github.repository == 'EfeDurmaz16/atlas-ci-bench'
+    name: DB / ${{ matrix.layout }} / API workers ${{ matrix.workers }} / sample ${{ matrix.sample }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2]
+        layout: [serial, overlap]
+        workers: [1, 2]
+    env:
+      PLAYWRIGHT_CHANNEL: chrome
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.7-pg17
+        env:
+          POSTGRES_USER: atlas_test
+          POSTGRES_PASSWORD: atlas_ci_synthetic
+          POSTGRES_DB: postgres
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U atlas_test -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - name: Run DB and real API browser regression
+        env:
+          TEST_DATABASE_URL: postgresql://atlas_test:atlas_ci_synthetic@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres
+          LAYOUT: ${{ matrix.layout }}
+          API_WORKERS: ${{ matrix.workers }}
+        run: |
+          if [[ "$LAYOUT" == serial ]]; then
+            vp run test:db
+            vp exec playwright test --config=playwright.api.config.ts --workers="$API_WORKERS"
+            exit
+          fi
+
+          vp test run --config=server/db/test.config.ts --maxWorkers=2 > "$RUNNER_TEMP/db-tests.log" 2>&1 &
+          db_pid=$!
+          vp exec playwright test --config=playwright.api.config.ts --workers="$API_WORKERS" > "$RUNNER_TEMP/api-tests.log" 2>&1 &
+          api_pid=$!
+
+          db_status=0
+          api_status=0
+          wait "$db_pid" || db_status=$?
+          wait "$api_pid" || api_status=$?
+          cat "$RUNNER_TEMP/db-tests.log" "$RUNNER_TEMP/api-tests.log"
+          [[ "$db_status" == 0 && "$api_status" == 0 ]]
+      - name: Upload API browser evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: api-${{ matrix.layout }}-${{ matrix.workers }}-${{ matrix.sample }}
+          path: test-results/api/
+          retention-days: 7
